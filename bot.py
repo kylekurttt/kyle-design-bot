@@ -1,6 +1,9 @@
 
 import os
 import asyncio
+import sqlite3
+import uuid
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import (
@@ -11,17 +14,39 @@ from aiogram.types import (
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN не задан")
+
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
+DB = "orders.db"
+
 PRODUCTS = {
-    "preview": ("🎮 YouTube-превью", 150, "399 ₽"),
-    "avatar": ("👑 Аватарка", 120, "299 ₽"),
-    "banner": ("🖼 Баннер YouTube", 190, "499 ₽"),
-    "bundle": ("💎 Полное оформление", 350, "999 ₽")
+    "preview": ("🎮 YouTube-превью", 150),
+    "avatar": ("👑 Аватарка", 120),
+    "banner": ("🖼 Баннер YouTube", 190),
+    "bundle": ("💎 Полное оформление", 350)
 }
 
-orders = {}
+
+def db():
+    return sqlite3.connect(DB)
+
+
+def init_db():
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS orders (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER,
+                product TEXT,
+                description TEXT,
+                stars INTEGER,
+                status TEXT
+            )
+        """)
+
 
 def main_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -30,12 +55,13 @@ def main_menu():
         [InlineKeyboardButton(text="💬 Поддержка", callback_data="support")]
     ])
 
+
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
         "👑 KYLE DESIGN\n\n"
         "Добро пожаловать в магазин графического дизайна!\n\n"
-        "🎨 Превью для YouTube\n"
+        "🎮 Превью для YouTube\n"
         "👑 Аватарки\n"
         "🖼 Баннеры\n"
         "💎 Комплексное оформление\n\n"
@@ -43,112 +69,172 @@ async def start(message: Message):
         reply_markup=main_menu()
     )
 
+
 @dp.callback_query(F.data == "catalog")
 async def catalog(call: CallbackQuery):
     buttons = []
-    for key, (name, stars, rubles) in PRODUCTS.items():
-        buttons.append([InlineKeyboardButton(
-            text=f"{name} · {rubles}",
-            callback_data=f"product:{key}"
-        )])
-    await call.message.edit_text(
-        "🎨 КАТАЛОГ KYLE DESIGN\n\nВыбери нужную услугу:",
+
+    for key, (name, stars) in PRODUCTS.items():
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"{name} · ⭐ {stars}",
+                callback_data=f"product:{key}"
+            )
+        ])
+
+    await call.message.answer(
+        "🎨 КАТАЛОГ KYLE DESIGN\n\nВыбери услугу:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )
     await call.answer()
 
+
 @dp.callback_query(F.data.startswith("product:"))
 async def product(call: CallbackQuery):
     key = call.data.split(":")[1]
+
     if key not in PRODUCTS:
         await call.answer("Товар не найден", show_alert=True)
         return
 
-    name, stars, rubles = PRODUCTS[key]
-    orders[call.from_user.id] = {
-        "product": name,
-        "stars": stars,
-        "step": "description"
-    }
+    name, stars = PRODUCTS[key]
+    order_id = uuid.uuid4().hex
+
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?)",
+            (order_id, call.from_user.id, name, "", stars, "description")
+        )
 
     await call.message.answer(
         f"✨ Ты выбрал: {name}\n"
-        f"Ориентировочная цена: {rubles}\n\n"
-        "Напиши, какой дизайн хочешь получить. "
-        "Укажи название канала, цвета и пожелания."
+        f"Цена: ⭐ {stars}\n\n"
+        "Опиши желаемый дизайн: название канала, "
+        "цвета, стиль и пожелания."
     )
     await call.answer()
 
+
 @dp.message(F.text)
 async def order_details(message: Message):
-    user_id = message.from_user.id
-    order = orders.get(user_id)
+    with db() as conn:
+        row = conn.execute(
+            """SELECT id, product, stars FROM orders
+            WHERE user_id = ? AND status = 'description'
+            ORDER BY rowid DESC LIMIT 1""",
+            (message.from_user.id,)
+        ).fetchone()
 
-    if not order or order["step"] != "description":
-        return
+        if not row:
+            return
 
-    order["description"] = message.text
-    order["step"] = "payment"
+        order_id, name, stars = row
+
+        conn.execute(
+            "UPDATE orders SET description = ?, status = 'payment' WHERE id = ?",
+            (message.text, order_id)
+        )
 
     await message.answer(
-        "📝 Заявка подготовлена!\n\n"
-        f"Услуга: {order['product']}\n"
-        f"Описание: {order['description']}\n\n"
-        "Для цифровой услуги оплата внутри бота "
-        "доступна через Telegram Stars.",
+        f"📝 Заявка подготовлена!\n\n"
+        f"Услуга: {name}\n"
+        f"Описание: {message.text}\n\n"
+        f"Стоимость: ⭐ {stars}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(
-                text=f"⭐ Оплатить {order['stars']} Stars",
-                callback_data="pay"
+                text=f"⭐ Оплатить {stars} Stars",
+                callback_data=f"pay:{order_id}"
             )],
             [InlineKeyboardButton(
                 text="Отменить заказ",
-                callback_data="cancel"
+                callback_data=f"cancel:{order_id}"
             )]
         ])
     )
 
-@dp.callback_query(F.data == "pay")
+
+@dp.callback_query(F.data.startswith("pay:"))
 async def pay(call: CallbackQuery):
-    order = orders.get(call.from_user.id)
-    if not order or order["step"] != "payment":
-        await call.answer("Сначала оформи заказ", show_alert=True)
+    order_id = call.data.split(":", 1)[1]
+
+    with db() as conn:
+        row = conn.execute(
+            """SELECT product, stars FROM orders
+            WHERE id = ? AND user_id = ? AND status = 'payment'""",
+            (order_id, call.from_user.id)
+        ).fetchone()
+
+    if not row:
+        await call.answer("Заказ не найден или уже оплачен", show_alert=True)
         return
+
+    name, stars = row
 
     await bot.send_invoice(
         chat_id=call.from_user.id,
-        title=order["product"],
+        title=name,
         description="Индивидуальный цифровой дизайн KYLE DESIGN",
-        payload=f"kyle:{call.from_user.id}",
+        payload=f"kyle:{order_id}",
         currency="XTR",
-        prices=[LabeledPrice(
-            label=order["product"],
-            amount=order["stars"]
-        )],
+        prices=[LabeledPrice(label=name, amount=stars)],
         provider_token=""
     )
     await call.answer()
 
+
 @dp.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery):
-    order = orders.get(query.from_user.id)
+    order_id = query.invoice_payload.replace("kyle:", "", 1)
+
+    with db() as conn:
+        row = conn.execute(
+            """SELECT stars FROM orders
+            WHERE id = ? AND user_id = ? AND status = 'payment'""",
+            (order_id, query.from_user.id)
+        ).fetchone()
+
     valid = (
-        order is not None
-        and order["step"] == "payment"
-        and query.invoice_payload == f"kyle:{query.from_user.id}"
+        row is not None
+        and query.currency == "XTR"
+        and query.total_amount == row[0]
     )
-    await query.answer(ok=valid, error_message=None if valid else "Заказ не найден")
+
+    await query.answer(
+        ok=valid,
+        error_message=None if valid else "Заказ не найден или сумма неверна"
+    )
+
 
 @dp.message(F.successful_payment)
 async def successful_payment(message: Message):
-    user_id = message.from_user.id
-    order = orders.get(user_id)
+    payment = message.successful_payment
+    order_id = payment.invoice_payload.replace("kyle:", "", 1)
 
-    if not order or order["step"] != "payment":
-        await message.answer("Оплата получена. Свяжись с поддержкой.")
-        return
+    with db() as conn:
+        row = conn.execute(
+            """SELECT product, description, stars FROM orders
+            WHERE id = ? AND user_id = ? AND status = 'payment'""",
+            (order_id, message.from_user.id)
+        ).fetchone()
 
-    order["step"] = "paid"
+        if not row:
+            await message.answer(
+                "Платёж получен. Обратись в поддержку для проверки заказа."
+            )
+            return
+
+        name, description, stars = row
+
+        if payment.currency != "XTR" or payment.total_amount != stars:
+            await message.answer(
+                "Платёж получен, но требуется ручная проверка."
+            )
+            return
+
+        conn.execute(
+            "UPDATE orders SET status = 'paid' WHERE id = ?",
+            (order_id,)
+        )
 
     await message.answer(
         "✅ ОПЛАТА ПОЛУЧЕНА!\n\n"
@@ -161,23 +247,51 @@ async def successful_payment(message: Message):
             ADMIN_ID,
             "🔔 НОВЫЙ ОПЛАЧЕННЫЙ ЗАКАЗ\n\n"
             f"Клиент: {message.from_user.full_name}\n"
-            f"ID: {user_id}\n"
-            f"Услуга: {order['product']}\n"
-            f"Описание: {order['description']}\n"
-            f"Оплата: {order['stars']} Stars"
+            f"ID: {message.from_user.id}\n"
+            f"Услуга: {name}\n"
+            f"Описание: {description}\n"
+            f"Оплата: {stars} Stars\n"
+            f"Заказ: {order_id}"
         )
+
 
 @dp.callback_query(F.data == "orders")
 async def my_orders(call: CallbackQuery):
-    order = orders.get(call.from_user.id)
-    if order:
-        await call.message.answer(
-            f"📦 Твой заказ: {order['product']}\n"
-            f"Статус: {order['step']}"
-        )
-    else:
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT product, status FROM orders
+            WHERE user_id = ? ORDER BY rowid DESC LIMIT 10""",
+            (call.from_user.id,)
+        ).fetchall()
+
+    if not rows:
         await call.message.answer("У тебя пока нет заказов.")
+    else:
+        text = "📦 ТВОИ ЗАКАЗЫ\n\n"
+        for name, status in rows:
+            text += f"• {name} — {status}\n"
+        await call.message.answer(text)
+
     await call.answer()
+
+
+@dp.callback_query(F.data.startswith("cancel:"))
+async def cancel(call: CallbackQuery):
+    order_id = call.data.split(":", 1)[1]
+
+    with db() as conn:
+        conn.execute(
+            """UPDATE orders SET status = 'cancelled'
+            WHERE id = ? AND user_id = ? AND status IN ('description', 'payment')""",
+            (order_id, call.from_user.id)
+        )
+
+    await call.message.answer(
+        "Заказ отменён.",
+        reply_markup=main_menu()
+    )
+    await call.answer()
+
 
 @dp.callback_query(F.data == "support")
 async def support(call: CallbackQuery):
@@ -187,16 +301,11 @@ async def support(call: CallbackQuery):
     )
     await call.answer()
 
-@dp.callback_query(F.data == "cancel")
-async def cancel(call: CallbackQuery):
-    orders.pop(call.from_user.id, None)
-    await call.message.answer("Заказ отменён.", reply_markup=main_menu())
-    await call.answer()
 
 async def main():
-    if not TOKEN:
-        raise RuntimeError("BOT_TOKEN не задан")
+    init_db()
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
